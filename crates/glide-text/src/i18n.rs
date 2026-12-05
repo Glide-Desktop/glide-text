@@ -133,6 +133,7 @@ glide_sdk::catalogue! {
     SaveFailed => "Couldn’t save", "Не вдалося зберегти";
     OpenFailed => "Couldn’t open", "Не вдалося відкрити";
     Binary => "it is a binary file", "це двійковий файл";
+    Corrupt => "its UTF-16 text is damaged", "його текст UTF-16 пошкоджено";
     TooLarge => "it is too large for the editor", "він завеликий для редактора";
     FontSize => "Font Size", "Розмір шрифту";
     RestoreSession => "Reopen Documents at Start", "Відкривати документи з минулого разу";

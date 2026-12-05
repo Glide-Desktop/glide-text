@@ -88,6 +88,7 @@ pub enum Hazard {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadError {
     Binary,
+    Corrupt,
     Large(u64),
     Io(String),
 }
@@ -151,9 +152,9 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, LoadError> {
             Err(_) => latin1(bytes),
         }
     } else if let Some(rest) = bytes.strip_prefix(b"\xff\xfe") {
-        utf16(rest, true).map_or_else(|| latin1(bytes), |text| (text, Encoding::Utf16Le, true))
+        (utf16(rest, true).ok_or(LoadError::Corrupt)?, Encoding::Utf16Le, true)
     } else if let Some(rest) = bytes.strip_prefix(b"\xfe\xff") {
-        utf16(rest, false).map_or_else(|| latin1(bytes), |text| (text, Encoding::Utf16Be, true))
+        (utf16(rest, false).ok_or(LoadError::Corrupt)?, Encoding::Utf16Be, true)
     } else if bytes[..bytes.len().min(8192)].contains(&0) {
         return Err(LoadError::Binary);
     } else {
@@ -203,13 +204,21 @@ pub fn read(path: &Path) -> Result<Decoded, LoadError> {
 }
 
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<SystemTime> {
+    use std::os::unix::fs::FileExt;
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Err(error) = glide_config::write_atomic(&target, bytes, 0o644) {
         if error.kind() != std::io::ErrorKind::PermissionDenied && error.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(error);
         }
-        let mut file = std::fs::OpenOptions::new().write(true).open(&target)?;
-        std::io::Write::write_all(&mut file, bytes)?;
+        let file = std::fs::OpenOptions::new().write(true).open(&target)?;
+        let old = file.metadata()?.len();
+        let head = bytes.len().min(usize::try_from(old).unwrap_or(usize::MAX));
+        // Grow past the old end first so ENOSPC strikes before any original byte is touched, then roll back to it.
+        if let Err(error) = file.write_all_at(&bytes[head..], head as u64) {
+            let _ = file.set_len(old);
+            return Err(error);
+        }
+        file.write_all_at(&bytes[..head], 0)?;
         file.set_len(bytes.len() as u64)?;
         file.sync_all()?;
     }
@@ -590,6 +599,8 @@ mod tests {
         assert_eq!(bom.text, "привіт");
         let utf16 = decode(&[0xff, 0xfe, b'h', 0, b'i', 0]).unwrap();
         assert_eq!((utf16.text.as_str(), utf16.encoding), ("hi", Encoding::Utf16Le));
+        assert_eq!(decode(&[0xff, 0xfe, b'h', 0, b'i']), Err(LoadError::Corrupt));
+        assert_eq!(decode(&[0xfe, 0xff, 0xd8, 0x00]), Err(LoadError::Corrupt));
         let latin = decode(&[b'c', b'a', b'f', 0xe9]).unwrap();
         assert_eq!((latin.text.as_str(), latin.encoding, latin.suspect), ("café", Encoding::Latin1, false));
         assert_eq!(decode(b"\x7fELF\x00\x00"), Err(LoadError::Binary));
@@ -759,5 +770,21 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "no temporary file is left behind");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn saving_in_a_locked_folder_rewrites_the_file_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("glide-text-locked-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("notes.txt");
+        std::fs::write(&path, "middle").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let longer = write(&path, b"much longer text").map(|_| std::fs::read_to_string(&path).unwrap());
+        let shorter = write(&path, b"tiny").map(|_| std::fs::read_to_string(&path).unwrap());
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(longer.unwrap(), "much longer text");
+        assert_eq!(shorter.unwrap(), "tiny");
     }
 }

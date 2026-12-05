@@ -2368,6 +2368,7 @@ impl App {
             Err(error) => {
                 let reason = match error {
                     LoadError::Binary => Text::Binary.text(self.lang).to_string(),
+                    LoadError::Corrupt => Text::Corrupt.text(self.lang).to_string(),
                     LoadError::Large(size) => {
                         format!("{} ({} MB)", Text::TooLarge.text(self.lang), size / (1024 * 1024))
                     }
@@ -2492,7 +2493,9 @@ impl App {
                     let doc = &mut self.docs[index];
                     doc.mark_saved(path.to_path_buf(), disk);
                     doc.saved = generation;
-                    if let Some(draft) = doc.draft.take() {
+                    if !doc.dirty()
+                        && let Some(draft) = doc.draft.take()
+                    {
                         let _ = std::fs::remove_file(draft);
                     }
                 }
@@ -2568,6 +2571,10 @@ impl App {
                 let was = self.active;
                 for id in std::mem::take(&mut self.batch) {
                     let Some(index) = self.index_of(id) else { continue };
+                    // Edits typed while a background save ran keep the tab and its draft open.
+                    if unsaved(&self.docs[index]) {
+                        continue;
+                    }
                     let doc = self.docs.remove(index);
                     if let Some(draft) = doc.draft {
                         let _ = std::fs::remove_file(draft);
@@ -3002,6 +3009,27 @@ mod tests {
         let _ = app.update(Message::Saved(id, path.clone(), generation, disk));
         assert!(!app.doc().unwrap().dirty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# Нотатки\r\nрядок\r\nще");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn edits_typed_during_a_save_keep_the_draft() {
+        let folder = std::env::temp_dir().join(format!("glide-text-midsave-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (path, draft) = (folder.join("notes.txt"), folder.join("draft.txt"));
+        std::fs::write(&path, "one").unwrap();
+        std::fs::write(&draft, "one two").unwrap();
+        let mut app = app();
+        let _ = app.update(Message::Loaded(path.clone(), document::read(&path)));
+        typed(&mut app, "x");
+        let doc = &mut app.docs[app.active];
+        let (id, generation, bytes) = (doc.id, doc.save_point(), doc.bytes());
+        doc.draft = Some(draft.clone());
+        typed(&mut app, "y");
+        let disk = document::write(&path, &bytes).map_err(|error| error.to_string());
+        let _ = app.update(Message::Saved(id, path, generation, disk));
+        assert!(app.doc().unwrap().dirty());
+        assert!(draft.exists(), "the newer edits still have their draft");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
