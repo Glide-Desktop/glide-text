@@ -130,6 +130,13 @@ fn dialog_parts<'a>(app: &'a App, paint: &Paint, dialog: &'a Dialog) -> DialogPa
             (Tone::Accent, Answer::Save),
             460.0,
         ),
+        DialogKind::Overwrite { .. } => confirm_parts(
+            paint.fg_2(),
+            lang,
+            [Key::OverwriteTitle, Key::OverwriteBody, Key::OverwriteAction],
+            (Tone::Danger, Answer::Save),
+            460.0,
+        ),
         DialogKind::Unsaved { docs, .. } => unsaved_parts(app, &paint, docs),
         DialogKind::About => (
             Key::AppName.text(lang).to_string(),

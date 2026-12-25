@@ -562,6 +562,27 @@ fn the_reload_button_replaces_a_modified_document_with_the_file_and_the_bar_stay
 }
 
 #[test]
+fn saving_over_a_change_made_by_another_program_asks_first() {
+    let (mut app, folder, path) = opened_file("overwrite", "one\n");
+    typed(&mut app, "mine");
+    changed_behind_our_back(&mut app, &path, "external\n");
+    let asked = |app: &App| matches!(app.dialog.as_ref().map(|d| &d.kind), Some(DialogKind::Overwrite { .. }));
+    let _ = app.update(Message::Command(Command::Save));
+    assert!(asked(&app));
+    let _ = app.update(named(Named::Enter, Code::Enter, false));
+    assert!(!asked(&app), "Enter does not overwrite");
+    assert_eq!(std::fs::read(&path).unwrap(), b"external\n");
+    let _ = app.update(Message::Command(Command::Save));
+    let _ = app.update(Message::Dialog(Answer::Save));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::read(&path).unwrap() != b"mineone\n" || std::fs::read_dir(&folder).unwrap().count() != 1 {
+        assert!(std::time::Instant::now() < deadline, "the agreed save reaches the disk on the io thread");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
 fn an_external_change_read_while_the_user_types_is_flagged_instead_of_dropped() {
     let (mut app, folder, path) = opened_file("raced", "one\n");
     changed_behind_our_back(&mut app, &path, "external\n");

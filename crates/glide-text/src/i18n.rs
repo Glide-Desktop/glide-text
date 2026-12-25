@@ -144,6 +144,9 @@ glide_sdk::catalogue! {
     ConvertTitle => "Save as UTF-8?", "Зберегти як UTF-8?";
     ConvertBody => "This file was opened as ISO-8859-1, and the text now has characters that encoding can’t hold. Saving as UTF-8 rewrites every non-ASCII character, so bytes that were never really ISO-8859-1 change for good.", "Цей файл відкрито як ISO-8859-1, а в тексті тепер є символи, яких це кодування не вміщає. Збереження в UTF-8 перепише кожен символ поза ASCII, тож байти, які насправді не були ISO-8859-1, зміняться назавжди.";
     ConvertAction => "Save as UTF-8", "Зберегти як UTF-8";
+    OverwriteTitle => "Overwrite the changed file?", "Перезаписати змінений файл?";
+    OverwriteBody => "Another program changed this file after it was opened. Saving will replace those changes.", "Інша програма змінила цей файл після відкриття. Збереження замінить ті зміни.";
+    OverwriteAction => "Overwrite", "Перезаписати";
     SuspectTitle => "Keep ISO-8859-1?", "Лишити ISO-8859-1?";
     SuspectBody => "This file is almost valid UTF-8 but has a few broken bytes, so it was opened as ISO-8859-1 and non-Latin text shows as odd characters. Saving keeps ISO-8859-1, so the bytes you didn’t edit stay exactly as they were.", "Цей файл майже коректний UTF-8, але має кілька пошкоджених байтів, тому його відкрито як ISO-8859-1, і нелатинський текст показано дивними символами. Збереження лишить ISO-8859-1, тож байти, яких ви не редагували, не зміняться.";
     SuspectAction => "Save as ISO-8859-1", "Зберегти як ISO-8859-1";

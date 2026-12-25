@@ -31,6 +31,7 @@ iced = { version = "0.14.0", default-features = false, features = [
     "markdown",
 ] }
 glide-app.workspace = true
+glide-bus.workspace = true
 glide-config.workspace = true
 glide-sdk.workspace = true
 regex = "1"

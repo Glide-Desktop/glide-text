@@ -15,9 +15,21 @@ pub enum After {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogKind {
-    Unsaved { docs: Vec<u64>, then: After },
+    Unsaved {
+        docs: Vec<u64>,
+        then: After,
+    },
     Revert(u64),
-    Encoding { id: u64, path: PathBuf, hazard: Hazard },
+    Encoding {
+        id: u64,
+        path: PathBuf,
+        hazard: Hazard,
+    },
+    /// The file changed outside the editor since it was read.
+    Overwrite {
+        id: u64,
+        path: PathBuf,
+    },
     About,
     Statistics,
     Settings,
@@ -59,6 +71,9 @@ impl App {
                 }
                 _ => self.abort_queue(),
             };
+        }
+        if let DialogKind::Overwrite { id, path } = dialog.kind {
+            return if answer == Answer::Save { self.write(id, path) } else { self.abort_queue() };
         }
         let DialogKind::Unsaved { docs, then } = dialog.kind else { return Task::none() };
         match answer {

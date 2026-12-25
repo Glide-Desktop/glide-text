@@ -29,7 +29,7 @@ pub(super) fn open_detached(program: &str, args: &[&str]) {
 pub(super) fn show_in_files(path: PathBuf) {
     let _ = std::thread::Builder::new().name("glide-text-reveal".into()).spawn(move || {
         let uri = glide_config::uri::file_uri(&path);
-        let shown = zbus::blocking::Connection::session().and_then(|connection| {
+        let shown = glide_bus::Connection::session().and_then(|connection| {
             connection.call_method(
                 Some("org.freedesktop.FileManager1"),
                 "/org/freedesktop/FileManager1",

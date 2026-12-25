@@ -236,6 +236,11 @@ impl App {
         let Some(index) = self.index_of(id) else { return self.abort_queue() };
         let doc = &self.docs[index];
         if let (Some(path), false) = (doc.path.clone(), as_new) {
+            let disk = document::modified(&path);
+            // The poll may be a second behind, so the file itself is asked too. A deleted one has nothing to lose.
+            if disk.is_some() && (doc.changed_on_disk || disk != doc.disk) {
+                return self.show(DialogKind::Overwrite { id, path });
+            }
             return self.write(id, path);
         }
         let ask = Ask {
