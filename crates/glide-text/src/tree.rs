@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub struct Tree {
     pub root: PathBuf,
     pub nodes: Vec<Node>,
     pub loaded: bool,
+    pub generation: u64,
+    listing: HashMap<PathBuf, u64>,
 }
 
 const SKIPPED: [&str; 3] = [".git", "node_modules", "target"];
@@ -69,7 +72,20 @@ fn natural(a: &str, b: &str) -> std::cmp::Ordering {
 impl Tree {
     #[must_use]
     pub fn new(root: PathBuf) -> Self {
-        Self { root, nodes: Vec::new(), loaded: false }
+        Self { root, nodes: Vec::new(), loaded: false, generation: 0, listing: HashMap::new() }
+    }
+
+    pub fn ask(&mut self, folder: &Path) -> Option<u64> {
+        let asked = self.listing.insert(folder.to_path_buf(), self.generation);
+        (asked != Some(self.generation)).then_some(self.generation)
+    }
+
+    pub fn arrived(&mut self, folder: &Path, generation: u64) -> bool {
+        let wanted = self.listing.get(folder) == Some(&generation);
+        if wanted {
+            self.listing.remove(folder);
+        }
+        wanted
     }
 
     #[must_use]
@@ -92,48 +108,30 @@ impl Tree {
     }
 
     pub fn fill(&mut self, folder: &Path, entries: Vec<Entry>) {
-        if folder == self.root {
-            let previous = std::mem::take(&mut self.nodes);
-            let mut nodes = Vec::with_capacity(previous.len().max(entries.len()));
-            for entry in entries {
-                let at = previous.iter().position(|node| node.depth == 0 && node.entry.path == entry.path);
-                match at.filter(|&at| previous[at].expanded) {
-                    Some(at) => {
-                        let end = previous[at + 1..]
-                            .iter()
-                            .position(|node| node.depth == 0)
-                            .map_or(previous.len(), |offset| at + 1 + offset);
-                        nodes.push(Node { entry, depth: 0, expanded: true, loading: true });
-                        nodes.extend(previous[at + 1..end].iter().cloned());
-                    }
-                    None => nodes.push(Node { entry, depth: 0, expanded: false, loading: false }),
-                }
-            }
-            self.nodes = nodes;
+        let (range, depth) = if folder == self.root {
             self.loaded = true;
-            return;
-        }
-        let Some(index) = self.position(folder) else { return };
-        if !self.nodes[index].expanded {
+            (0..self.nodes.len(), 0)
+        } else {
+            let Some(index) = self.position(folder) else { return };
             self.nodes[index].loading = false;
-            return;
+            if !self.nodes[index].expanded {
+                return;
+            }
+            (index + 1..self.subtree_end(index), self.nodes[index].depth + 1)
+        };
+        let previous = &self.nodes[range.clone()];
+        let mut nodes = Vec::with_capacity(previous.len().max(entries.len()));
+        for entry in entries {
+            let at = previous.iter().position(|node| node.depth == depth && node.entry.path == entry.path);
+            match at.filter(|&at| previous[at].expanded) {
+                Some(at) => {
+                    nodes.push(Node { entry, depth, expanded: true, loading: true });
+                    nodes.extend(previous[at + 1..].iter().take_while(|node| node.depth > depth).cloned());
+                }
+                None => nodes.push(Node { entry, depth, expanded: false, loading: false }),
+            }
         }
-        let end = self.subtree_end(index);
-        let depth = self.nodes[index].depth + 1;
-        let previously: Vec<PathBuf> = self.nodes[index + 1..end]
-            .iter()
-            .filter(|node| node.expanded)
-            .map(|node| node.entry.path.clone())
-            .collect();
-        let children: Vec<Node> = entries
-            .into_iter()
-            .map(|entry| {
-                let expanded = previously.contains(&entry.path);
-                Node { entry, depth, expanded, loading: expanded }
-            })
-            .collect();
-        self.nodes.splice(index + 1..end, children);
-        self.nodes[index].loading = false;
+        self.nodes.splice(range, nodes);
     }
 
     pub fn toggle(&mut self, path: &Path) -> Option<PathBuf> {
@@ -151,11 +149,6 @@ impl Tree {
         self.nodes[index].expanded = true;
         self.nodes[index].loading = true;
         Some(path.to_path_buf())
-    }
-
-    #[must_use]
-    pub fn expanded(&self) -> Vec<PathBuf> {
-        self.nodes.iter().filter(|node| node.expanded).map(|node| node.entry.path.clone()).collect()
     }
 
     #[must_use]
@@ -271,6 +264,45 @@ mod tests {
         tree.fill(&PathBuf::from("/r/a"), vec![entry("/r/a/x", false)]);
         assert!(!tree.nodes[0].loading);
         assert_eq!(tree.nodes.len(), 1);
+    }
+
+    #[test]
+    fn a_refresh_lists_every_open_folder_once_and_drops_replies_from_before_it() {
+        let mut tree = Tree::new(PathBuf::from("/r"));
+        let children = |folder: &Path| -> Vec<Entry> {
+            let depth = folder.components().count();
+            let names = if depth < 4 { vec!["a", "b", "c", "d"] } else { Vec::new() };
+            names.into_iter().map(|name| entry(&folder.join(name).to_string_lossy(), true)).collect()
+        };
+        let refresh = |tree: &mut Tree, open: bool| {
+            let mut listings = 0;
+            let mut coming = vec![(tree.root.clone(), tree.ask(&PathBuf::from("/r")).unwrap())];
+            while let Some((folder, generation)) = coming.pop() {
+                listings += 1;
+                assert!(tree.arrived(&folder, generation));
+                tree.fill(&folder, children(&folder));
+                if open {
+                    for child in children(&folder) {
+                        tree.toggle(&child.path);
+                    }
+                }
+                for pending in tree.pending() {
+                    if let Some(generation) = tree.ask(&pending) {
+                        coming.push((pending, generation));
+                    }
+                }
+            }
+            listings
+        };
+        assert_eq!(refresh(&mut tree, true), 1 + 4 + 16);
+        let shown = tree.nodes.clone();
+        tree.generation += 1;
+        assert_eq!(refresh(&mut tree, false), 1 + 4 + 16);
+        assert_eq!(tree.nodes, shown);
+        let old = tree.ask(&PathBuf::from("/r")).unwrap();
+        tree.generation += 1;
+        assert!(tree.ask(&PathBuf::from("/r")).is_some(), "a refresh does not trust a listing begun before it");
+        assert!(!tree.arrived(&PathBuf::from("/r"), old));
     }
 
     #[test]

@@ -62,9 +62,11 @@ pub fn replacement(pattern: &Regex, query: &Query, text: &str, found: &Range<usi
 }
 
 #[must_use]
-pub(crate) fn replace_all(pattern: &Regex, query: &Query, text: &str, with: &str) -> (String, usize) {
+pub(crate) fn replace_all(
+    pattern: &Regex, query: &Query, text: &str, with: &str, caret: usize,
+) -> (String, usize, usize) {
     let mut out = String::with_capacity(text.len());
-    let (mut last, mut count) = (0, 0);
+    let (mut last, mut count, mut moved) = (0, 0, caret);
     for captures in pattern.captures_iter(text) {
         let Some(all) = captures.get(0).filter(|all| !all.is_empty()) else { continue };
         out.push_str(&text[last..all.start()]);
@@ -75,9 +77,12 @@ pub(crate) fn replace_all(pattern: &Regex, query: &Query, text: &str, with: &str
         }
         last = all.end();
         count += 1;
+        if all.start() < caret {
+            moved = out.len() + caret.saturating_sub(last);
+        }
     }
     out.push_str(&text[last..]);
-    (out, count)
+    (out, count, moved)
 }
 
 #[cfg(test)]
@@ -109,7 +114,7 @@ mod tests {
         assert_eq!(replacement(&anchored, &context, "ba", &(1..2), "X"), "X");
         let empty = Query { text: "x*".into(), regex: true, ..Query::default() };
         let stars = empty.compile().unwrap().unwrap();
-        assert_eq!(replace_all(&stars, &empty, "ax", "-"), (String::from("a-"), 1));
+        assert_eq!(replace_all(&stars, &empty, "ax", "-", 0), (String::from("a-"), 1, 0));
         assert!(Query { regex: true, ..query("(") }.compile().is_err());
     }
 
@@ -127,9 +132,9 @@ mod tests {
     fn replace_all_keeps_dollars_literal_unless_regex() {
         let literal = query("x");
         let pattern = literal.compile().unwrap().unwrap();
-        assert_eq!(replace_all(&pattern, &literal, "x y x", "$1"), ("$1 y $1".into(), 2));
+        assert_eq!(replace_all(&pattern, &literal, "x y x", "$1", 3), ("$1 y $1".into(), 2, 4));
         let regex = Query { regex: true, ..query("(x)") };
         let pattern = regex.compile().unwrap().unwrap();
-        assert_eq!(replace_all(&pattern, &regex, "x y", "<$1>"), ("<x> y".into(), 1));
+        assert_eq!(replace_all(&pattern, &regex, "x y", "<$1>", 1), ("<x> y".into(), 1, 3));
     }
 }

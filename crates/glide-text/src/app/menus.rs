@@ -8,7 +8,10 @@ use iced::{Point, Task, clipboard};
 
 use super::system::show_in_files;
 use super::{App, Command, EDITOR, Message};
-use crate::i18n::Key as Text;
+use crate::config::Preferences;
+use crate::document::{Document, Ending};
+use crate::i18n::{Key as Text, Lang};
+use crate::syntax::Language;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bar {
@@ -73,17 +76,60 @@ impl Menu {
 
 pub type Item = glide_sdk::menu::Item<Command>;
 
+#[derive(Debug, PartialEq)]
+pub(super) struct Basis {
+    lang: Lang,
+    prefs: Preferences,
+    recent: Vec<PathBuf>,
+    document: Option<(Option<Language>, Language, Ending)>,
+    states: [bool; 14],
+}
+
 impl App {
+    pub(super) fn menu_basis(&self) -> Basis {
+        let doc = self.doc();
+        Basis {
+            lang: self.lang,
+            prefs: self.prefs.clone(),
+            recent: self.recent.clone(),
+            document: doc.map(|doc| (doc.pinned, doc.detected, doc.ending)),
+            states: [
+                doc.is_some_and(|doc| doc.path.is_some()),
+                doc.is_some_and(Document::dirty),
+                doc.is_some_and(Document::has_selection),
+                doc.is_some_and(|doc| doc.history.can_undo()),
+                doc.is_some_and(|doc| doc.history.can_redo()),
+                doc.is_some_and(Document::previewable),
+                self.docs.iter().any(Document::dirty),
+                self.docs.len() > 1,
+                self.closed.is_empty(),
+                self.tree.is_some(),
+                self.previewing(),
+                self.zoom != 0.0,
+                self.focus,
+                self.window.frame == super::Frame::Fullscreen,
+            ],
+        }
+    }
+
     pub(super) fn publish_menu(&mut self) {
         let Some(publisher) = &self.publisher else { return };
+        let basis = Some(self.menu_basis());
+        if self.published == basis {
+            return;
+        }
         let (menu, commands) = crate::chrome::export_menu(self);
-        self.exported = commands;
         publisher.set(menu);
+        self.exported = commands;
+        self.published = basis;
     }
 
     pub(super) fn on_menu_bar(&mut self, event: menubar::Event) -> Task<Message> {
         match event {
-            menubar::Event::Ready(publisher) => self.publisher = Some(publisher),
+            menubar::Event::Ready(publisher) => {
+                self.publisher = Some(publisher);
+                self.published = None;
+            }
             menubar::Event::Shown(shown) => {
                 self.shell_menu = shown;
                 if shown

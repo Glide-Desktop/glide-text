@@ -121,28 +121,27 @@ fn build(
 }
 
 fn config(key: &str) -> Option<&'static HighlightConfiguration> {
-    static CONFIGS: OnceLock<Vec<(&'static str, Option<HighlightConfiguration>)>> = OnceLock::new();
-    let configs = CONFIGS.get_or_init(|| {
-        let mut configs: Vec<_> = Language::ALL
-            .into_iter()
-            .filter_map(|language| {
-                let grammar = language.grammar()?;
-                let (highlights, injections) = language.queries();
-                Some((language.key(), build(grammar, language.key(), &highlights, &injections)))
-            })
-            .collect();
-        configs.push((
-            INLINE_KEY,
+    static CONFIGS: [OnceLock<Option<HighlightConfiguration>>; Language::ALL.len()] =
+        [const { OnceLock::new() }; Language::ALL.len()];
+    static INLINE: OnceLock<Option<HighlightConfiguration>> = OnceLock::new();
+    if key == INLINE_KEY {
+        let inline = INLINE.get_or_init(|| {
             build(
                 tree_sitter_md::INLINE_LANGUAGE.into(),
                 INLINE_KEY,
                 tree_sitter_md::HIGHLIGHT_QUERY_INLINE,
                 tree_sitter_md::INJECTION_QUERY_INLINE,
-            ),
-        ));
-        configs
+            )
+        });
+        return inline.as_ref();
+    }
+    let at = Language::ALL.iter().position(|language| language.key() == key)?;
+    let config = CONFIGS[at].get_or_init(|| {
+        let language = Language::ALL[at];
+        let (highlights, injections) = language.queries();
+        build(language.grammar()?, language.key(), &highlights, &injections)
     });
-    configs.iter().find(|(name, _)| *name == key).and_then(|(_, config)| config.as_ref())
+    config.as_ref()
 }
 
 fn injected<'a>(name: &str) -> Option<&'a HighlightConfiguration> {
@@ -273,6 +272,13 @@ fn mark_notes(lines: &mut Lines, text: &str) {
             }
         }
         *spans = marked;
+    }
+}
+
+pub fn nudge(line: &mut [(Range<usize>, Style)], start: usize, old_end: usize, new_end: usize) {
+    let moved = |at: usize| if at >= old_end { at - old_end + new_end } else { at.min(start) };
+    for (range, _) in line {
+        *range = moved(range.start)..moved(range.end);
     }
 }
 

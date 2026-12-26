@@ -151,3 +151,15 @@ fn aliases_from_fence_info_strings_resolve() {
     }
     assert_eq!(Language::from_key("brainfuck"), None);
 }
+
+#[test]
+fn an_edit_inside_a_line_carries_its_colours_along() {
+    let spans = |line: &str| highlight(Language::Rust, line).swap_remove(0);
+    let mut line = spans("let a = \"b\";");
+    super::nudge(&mut line, 5, 5, 8);
+    assert_eq!(line, spans("let aaaa = \"b\";"), "typing");
+    super::nudge(&mut line, 5, 8, 5);
+    assert_eq!(line, spans("let a = \"b\";"), "deleting");
+    super::nudge(&mut line, 2, 6, 3);
+    assert!(line.iter().all(|(range, _)| range.start <= range.end));
+}

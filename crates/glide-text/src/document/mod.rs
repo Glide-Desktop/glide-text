@@ -5,6 +5,7 @@ mod tests;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::SystemTime;
 
 use glide_sdk::widget::EditorContent as Content;
@@ -17,6 +18,8 @@ use crate::syntax::{self, Language, Lines};
 pub use codec::{
     Decoded, Encoding, Ending, LoadError, MAX_BYTES, damaged_utf8, decode, encode, fits, modified, read, write,
 };
+
+const LARGE: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Trust {
@@ -105,6 +108,7 @@ pub struct Document {
     pub highlighted: u64,
     pub detect_pending: bool,
     pub draft: Option<PathBuf>,
+    pub drafted: Arc<AtomicU64>,
     counted: std::cell::Cell<(u64, usize)>,
 }
 
@@ -133,6 +137,7 @@ impl Document {
             highlighted: u64::MAX,
             detect_pending: false,
             draft: None,
+            drafted: Arc::new(AtomicU64::new(u64::MAX)),
             counted: std::cell::Cell::new((u64::MAX, 0)),
         }
     }
@@ -140,7 +145,7 @@ impl Document {
     #[must_use]
     pub fn open(id: u64, path: PathBuf, decoded: Decoded) -> Self {
         let mut document = Self::new(id, 0);
-        document.disk = modified(&path);
+        document.disk = decoded.disk;
         document.detected = detect::detect(Some(&path), &decoded.text);
         document.path = Some(path);
         document.set_text(decoded.text);
@@ -204,6 +209,24 @@ impl Document {
         selection(self.cursor(), &self.text)
     }
 
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        let cursor = self.cursor();
+        cursor.selection.is_some_and(|anchor| anchor != cursor.position)
+    }
+
+    #[must_use]
+    pub fn column(&self) -> usize {
+        let Position { line, column } = self.cursor().position;
+        let Some(line) = self.content.line(line) else { return 0 };
+        line.text[..line.text.floor_char_boundary(column)].chars().count()
+    }
+
+    #[must_use]
+    pub(crate) const fn resting(&self) -> bool {
+        !self.detect_pending || self.text.len() <= LARGE
+    }
+
     pub fn perform(&mut self, action: Action) -> bool {
         let kind = match &action {
             Action::Edit(Edit::Insert(c)) if !c.is_whitespace() || *c == ' ' => Kind::Typing,
@@ -239,6 +262,11 @@ impl Document {
         let added = new[diff.start..diff.new_end].matches('\n').count();
         if removed != added {
             self.lines = Arc::new(syntax::shift(&self.lines, line + 1, removed, added));
+            self.paint += 1;
+        } else if removed == 0 && self.lines.get(line).is_some_and(|spans| !spans.is_empty()) {
+            let first = self.text[..diff.start].rfind('\n').map_or(0, |at| at + 1);
+            let spans = &mut Arc::make_mut(&mut self.lines)[line];
+            syntax::nudge(spans, diff.start - first, diff.old_end - first, diff.new_end - first);
             self.paint += 1;
         }
     }
@@ -309,7 +337,7 @@ impl Document {
         self.trust = Trust::of(decoded.suspect);
         self.history.seal();
         self.saved = self.history.generation();
-        self.disk = self.path.as_deref().and_then(modified);
+        self.disk = decoded.disk;
         self.changed_on_disk = false;
     }
 
@@ -384,7 +412,7 @@ impl Document {
     #[must_use]
     pub fn words(&self) -> usize {
         let (revision, words) = self.counted.get();
-        if revision == self.revision {
+        if revision == self.revision || (revision != u64::MAX && !self.resting()) {
             return words;
         }
         let words = self.text.split_whitespace().count();

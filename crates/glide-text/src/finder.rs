@@ -81,13 +81,15 @@ impl Finder {
             self.hits = (0..self.entries.len()).collect();
             return;
         }
+        let wanted = wanted(&self.query);
         let mut scored: Vec<(i32, usize)> = self
             .entries
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
-                let by_name = fuzzy(&self.query, &entry.label).map(|score| score + 100);
-                let by_path = || fuzzy(&self.query, &format!("{}/{}", entry.detail, entry.label));
+                let by_name = fuzzy(&wanted, entry.label.chars()).map(|score| score + 100);
+                let path = entry.detail.chars().chain(std::iter::once('/')).chain(entry.label.chars());
+                let by_path = || fuzzy(&wanted, path);
                 Some((by_name.or_else(by_path)?, index))
             })
             .collect();
@@ -124,28 +126,33 @@ impl Finder {
     }
 }
 
-#[must_use]
-pub fn fuzzy(query: &str, text: &str) -> Option<i32> {
-    let wanted: Vec<char> = query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+fn wanted(query: &str) -> Vec<char> {
+    query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
+}
+
+fn fuzzy(wanted: &[char], text: impl Iterator<Item = char>) -> Option<i32> {
     if wanted.is_empty() {
         return Some(0);
     }
-    let chars: Vec<char> = text.chars().collect();
-    let (mut at, mut score, mut previous) = (0, 0, None);
-    for (index, c) in chars.iter().enumerate() {
-        if at < wanted.len() && c.to_lowercase().next() == Some(wanted[at]) {
+    let (mut at, mut score, mut length) = (0, 0, 0);
+    let (mut before, mut joined) = (None, false);
+    for c in text {
+        let hit = at < wanted.len() && c.to_lowercase().next() == Some(wanted[at]);
+        if hit {
             score += 10;
-            if index > 0 && previous == Some(index - 1) {
+            if joined {
                 score += 15;
             }
-            if index == 0 || !chars[index - 1].is_alphanumeric() {
+            if before.is_none_or(|before: char| !before.is_alphanumeric()) {
                 score += 12;
             }
-            previous = Some(index);
             at += 1;
         }
+        joined = hit;
+        before = Some(c);
+        length += 1;
     }
-    (at == wanted.len()).then(|| score - i32::try_from(chars.len() / 4).unwrap_or(0))
+    (at == wanted.len()).then_some(score - length / 4)
 }
 
 fn visible(name: &str, hidden: bool) -> bool {
@@ -157,15 +164,11 @@ fn relative(root: &Path, path: &Path) -> String {
 }
 
 #[must_use]
-pub fn index(root: &Path, hidden: bool) -> Vec<Entry> {
-    index_until(root, hidden, || false)
-}
-
-fn index_until(root: &Path, hidden: bool, stop: impl Fn() -> bool) -> Vec<Entry> {
+pub fn index(root: &Path, hidden: bool, generation: u64, latest: &AtomicU64) -> Vec<Entry> {
     let mut found = Vec::new();
     let mut folders = vec![root.to_path_buf()];
     while let Some(folder) = folders.pop() {
-        if stop() {
+        if latest.load(Ordering::Relaxed) != generation {
             return Vec::new();
         }
         let Ok(read) = std::fs::read_dir(&folder) else { continue };
@@ -207,7 +210,7 @@ fn readable(path: &Path) -> Option<String> {
 pub fn search(root: &Path, query: &Query, hidden: bool, generation: u64, latest: &AtomicU64) -> Vec<Entry> {
     let Ok(Some(pattern)) = query.compile() else { return Vec::new() };
     let mut found = Vec::new();
-    for entry in index_until(root, hidden, || latest.load(Ordering::Relaxed) != generation) {
+    for entry in index(root, hidden, generation, latest) {
         if latest.load(Ordering::Relaxed) != generation || found.len() >= MAX_RESULTS {
             break;
         }
@@ -338,6 +341,10 @@ fn headings(text: &str) -> Vec<Entry> {
 mod tests {
     use super::*;
 
+    fn fuzzy(query: &str, text: &str) -> Option<i32> {
+        super::fuzzy(&wanted(query), text.chars())
+    }
+
     fn names(language: Language, text: &str) -> Vec<(String, String)> {
         symbols(language, text).into_iter().map(|entry| (entry.label, entry.detail)).collect()
     }
@@ -433,7 +440,8 @@ mod tests {
         std::fs::write(root.join("target/b.txt"), "needle\n").unwrap();
         std::fs::write(root.join(".hidden"), "needle\n").unwrap();
         std::fs::write(root.join("blob.bin"), b"needle\0\0").unwrap();
-        let files: Vec<String> = index(&root, false).into_iter().map(|entry| entry.label).collect();
+        let files: Vec<String> =
+            index(&root, false, 0, &AtomicU64::new(0)).into_iter().map(|entry| entry.label).collect();
         assert_eq!(files, ["blob.bin", "a.txt"]);
         let query = Query { text: "NEEDLE".into(), ..Query::default() };
         let latest = AtomicU64::new(7);

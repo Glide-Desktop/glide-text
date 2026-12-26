@@ -4,6 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use glide_app::menubar;
 use glide_sdk::theme::motion;
+use iced::futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use iced::widget::markdown;
 use iced::{Subscription, Task, window};
 
@@ -17,19 +18,31 @@ use crate::syntax::{self, Language, Lines};
 const TICK: Duration = Duration::from_secs(1);
 const NOTICE: Duration = Duration::from_secs(4);
 const SESSION_EVERY: Duration = Duration::from_secs(10);
-const SYNC_HIGHLIGHT: usize = 96 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Poll {
-    Idle,
-    Asked,
-}
+const SYNC_HIGHLIGHT: usize = 8 * 1024;
 
 type Watched = (u64, PathBuf, Option<SystemTime>);
 pub(super) type Stamp = (u64, Option<SystemTime>, Option<SystemTime>);
 
 pub(super) fn stamps(watched: Vec<Watched>) -> Vec<Stamp> {
     watched.into_iter().map(|(id, path, seen)| (id, seen, document::modified(&path))).collect()
+}
+
+pub(super) fn disk_changes(watched: Vec<Watched>) -> UnboundedReceiver<Vec<Stamp>> {
+    let (sender, changes) = unbounded();
+    let _ = std::thread::Builder::new().name("glide-text-disk".into()).spawn(move || {
+        loop {
+            std::thread::sleep(TICK);
+            if sender.is_closed() {
+                return;
+            }
+            let mut news = stamps(watched.clone());
+            news.retain(|(_, seen, disk)| seen != disk);
+            if !news.is_empty() && sender.unbounded_send(news).is_err() {
+                return;
+            }
+        }
+    });
+    changes
 }
 
 impl App {
@@ -48,9 +61,19 @@ impl App {
                 iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::Dropped(path)),
                 _ => None,
             }),
-            iced::time::every(TICK).map(|_| Message::Tick),
             Subscription::run(config::changes).map(Message::Prefs),
         ];
+        let watched = self.watched();
+        if !watched.is_empty() {
+            subscriptions
+                .push(Subscription::run_with(watched, |watched| disk_changes(watched.clone())).map(Message::Stamped));
+        }
+        if self.notice.is_some() || self.doc().is_some_and(|doc| doc.detect_pending) {
+            subscriptions.push(iced::time::every(TICK).map(|_| Message::Tick));
+        }
+        if self.session_key() != self.session_mark {
+            subscriptions.push(iced::time::every(SESSION_EVERY).map(|_| Message::Tick));
+        }
         if let Some(handles) = self.handles {
             subscriptions.push(Subscription::run_with(handles, menubar::events).map(Message::MenuBar));
         }
@@ -62,36 +85,40 @@ impl App {
 
     pub(super) fn highlighted(&mut self, id: u64, revision: u64, language: Language, lines: Arc<Lines>) {
         self.in_flight.remove(&id);
-        if let Some(index) = self.index_of(id) {
+        let fits = |doc: &document::Document| doc.revision == revision || doc.lines.len() == lines.len();
+        if let Some(index) = self.index_of(id).filter(|&index| fits(&self.docs[index])) {
             self.docs[index].install(revision, language, Arc::unwrap_or_clone(lines));
         }
     }
 
-    pub(super) fn tick(&mut self) -> Task<Message> {
+    fn session_key(&self) -> u64 {
+        self.docs
+            .iter()
+            .map(|doc| doc.revision.wrapping_mul(31).wrapping_add(doc.id) + u64::from(doc.dirty()))
+            .sum::<u64>()
+            + self.docs.len() as u64
+            + self.active as u64
+    }
+
+    pub(super) fn tick(&mut self) {
         self.notice.take_if(|(_, at)| at.elapsed() >= NOTICE);
         if let Some(doc) = self.doc_mut()
             && doc.detect_pending
-            && doc.text.len() <= DETECT_LIMIT
         {
-            doc.redetect();
-        }
-        let mut tasks = Vec::new();
-        let watched = self.watched();
-        if self.disk == Poll::Idle && !watched.is_empty() {
-            self.disk = Poll::Asked;
-            tasks.push(blocking(move || stamps(watched), Message::Stamped));
+            if doc.text.len() <= DETECT_LIMIT {
+                doc.redetect();
+            } else {
+                doc.detect_pending = false;
+            }
         }
         if self.session_at.elapsed() >= SESSION_EVERY {
             self.session_at = Instant::now();
-            let mark: u64 = self.docs.iter().map(|doc| doc.revision.wrapping_mul(31).wrapping_add(doc.id)).sum::<u64>()
-                + self.docs.len() as u64
-                + self.active as u64;
+            let mark = self.session_key();
             if mark != self.session_mark {
                 self.session_mark = mark;
                 self.save_session();
             }
         }
-        Task::batch(tasks)
     }
 
     pub(super) fn watched(&self) -> Vec<Watched> {
@@ -100,19 +127,20 @@ impl App {
     }
 
     pub(super) fn stamped(&mut self, stamps: Vec<Stamp>) -> Task<Message> {
-        self.disk = Poll::Idle;
         let mut tasks = Vec::new();
         for (id, seen, disk) in stamps {
             let Some(doc) = self.index_of(id).map(|index| &mut self.docs[index]) else { continue };
             if doc.disk != seen || disk == seen || doc.changed_on_disk {
                 continue;
             }
-            match doc.path.clone().filter(|_| disk.is_some() && !doc.dirty()) {
-                Some(path) => {
-                    doc.disk = disk;
-                    tasks.push(blocking(move || document::read(&path), move |result| Message::Reloaded(id, result)));
+            if let Some(path) = doc.path.clone().filter(|_| disk.is_some() && !doc.dirty()) {
+                doc.disk = disk;
+                tasks.push(blocking(move || document::read(&path), move |result| Message::Reloaded(id, result)));
+            } else {
+                doc.changed_on_disk = true;
+                if disk.is_none() {
+                    doc.saved = u64::MAX;
                 }
-                None => doc.changed_on_disk = true,
             }
         }
         Task::batch(tasks)
@@ -151,11 +179,17 @@ impl App {
             return;
         }
         let Some(doc) = self.docs.get(self.active) else { return };
+        let shown = self.table.as_ref().map(|table| table.doc).or(self.markdown.as_ref().map(|(id, ..)| *id));
+        if shown == Some(doc.id) && !doc.resting() {
+            return;
+        }
         let key = (doc.id, doc.revision);
         if let Some(delimiter) = doc.table_delimiter() {
             self.markdown = None;
-            if self.table.as_ref().is_none_or(|(id, revision, _)| (*id, *revision) != key) {
-                self.table = Some((key.0, key.1, crate::table::parse(&doc.text, delimiter)));
+            if self.table.as_ref().is_none_or(|table| (table.doc, table.revision) != key) {
+                let rows = crate::table::parse(&doc.text, delimiter);
+                let widths = crate::table::widths(&rows);
+                self.table = Some(crate::table::Table { doc: key.0, revision: key.1, rows, widths });
             }
             return;
         }

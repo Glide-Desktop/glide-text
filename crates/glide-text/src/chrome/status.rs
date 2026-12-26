@@ -24,10 +24,7 @@ fn status_parts(app: &App, button: f32) -> Parts<'_> {
     let mut right: Vec<Element<'_, Message>> = Vec::new();
     if let Some(doc) = app.doc() {
         let cursor = doc.cursor().position;
-        let line_start =
-            crate::document::offset(&doc.text, iced::widget::text_editor::Position { line: cursor.line, column: 0 });
-        let caret = crate::document::offset(&doc.text, cursor);
-        let column = doc.text[line_start..caret].chars().count() + 1;
+        let column = doc.column() + 1;
         left.push(
             text(
                 format!("{} {}, {} {column}", Key::Line.text(lang), cursor.line + 1, Key::Column.text(lang)),
@@ -36,9 +33,8 @@ fn status_parts(app: &App, button: f32) -> Parts<'_> {
             .color(paint.fg_2())
             .into(),
         );
-        let selected = doc.selected();
-        if !selected.is_empty() {
-            let count = doc.text[selected].chars().count();
+        if doc.has_selection() {
+            let count = doc.text[doc.selected()].chars().count();
             left.push(text(format!("{count} {}", Key::Selected.text(lang)), TextStyle::CAP).color(paint.fg_3()).into());
         }
         if doc.text.len() <= 2 * 1024 * 1024 {

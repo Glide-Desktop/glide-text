@@ -7,7 +7,7 @@ use super::files::DETECT_LIMIT;
 use super::system::{open_detached, show_in_files};
 use super::{App, Bar, Command, DialogKind, EDITOR, GOTO_ID, MenuKind, Message};
 use crate::config;
-use crate::document::{Document, Ending};
+use crate::document::{self, Document, Ending};
 use crate::edit;
 use crate::finder;
 use crate::history::Kind;
@@ -335,7 +335,7 @@ impl App {
             Command::Unindent => edit::unindent(&doc.text, &selection, indent),
             Command::Case(case) => edit::change_case(&doc.text, &selection, case),
             Command::TrimTrailing => edit::trim_trailing(&doc.text).map(|text| {
-                let caret = selection.start.min(text.len());
+                let caret = document::offset(&text, document::position(&doc.text, selection.start));
                 edit::Change { range: 0..doc.text.len(), text, select: caret..caret }
             }),
             Command::InsertDate => {

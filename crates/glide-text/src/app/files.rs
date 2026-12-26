@@ -59,11 +59,14 @@ impl App {
         }
     }
 
-    pub(super) fn listed(&mut self, folder: &Path, result: Result<Vec<Entry>, String>) -> Task<Message> {
-        if let Some(tree) = &mut self.tree {
+    pub(super) fn listed(
+        &mut self, folder: &Path, generation: u64, result: Result<Vec<Entry>, String>,
+    ) -> Task<Message> {
+        if let Some(tree) = &mut self.tree
+            && tree.arrived(folder, generation)
+        {
             tree.fill(folder, result.unwrap_or_default());
-            let pending = tree.pending().into_iter().filter(|path| *path != folder).collect::<Vec<_>>();
-            return Task::batch(pending.into_iter().map(|path| self.list(path)));
+            return Task::batch(tree.pending().into_iter().map(|path| self.list(path)));
         }
         Task::none()
     }
@@ -84,6 +87,9 @@ impl App {
             self.revert(id)
         } else {
             doc.disk = doc.path.as_deref().and_then(document::modified);
+            if doc.disk.is_none() {
+                doc.saved = u64::MAX;
+            }
             Task::none()
         }
     }
@@ -152,6 +158,7 @@ impl App {
     }
 
     pub(super) fn loaded(&mut self, path: PathBuf, result: Result<Decoded, LoadError>) -> Task<Message> {
+        let jump = self.pending_jump.take_if(|(jump, _)| *jump == path).map(|(_, line)| line);
         let decoded = match result {
             Ok(decoded) => decoded,
             Err(LoadError::Io(_)) if !path.exists() => Decoded::plain(String::new()),
@@ -170,8 +177,12 @@ impl App {
         };
         if let Some(index) = self.index_of_path(&path) {
             self.select(index);
+            if let Some(line) = jump {
+                self.place_line(line);
+            }
             return operation::focus(EDITOR);
         }
+        self.restoring.retain(|(_, tab)| tab.path.as_deref() != Some(&path));
         config::remember(&mut self.recent, &path);
         let reveal = self.tree.as_mut().map(|tree| tree.reveal(&path)).unwrap_or_default();
         let id = self.take_id();
@@ -189,9 +200,7 @@ impl App {
             self.docs.insert(at, doc);
             self.active = at;
         }
-        if let Some((jump, line)) = self.pending_jump.take()
-            && self.doc().and_then(|doc| doc.path.as_ref()) == Some(&jump)
-        {
+        if let Some(line) = jump {
             self.place_line(line);
         }
         let mut tasks: Vec<_> = reveal.into_iter().map(|folder| self.list(folder)).collect();
@@ -209,20 +218,21 @@ impl App {
         self.list(folder)
     }
 
-    fn list(&self, folder: PathBuf) -> Task<Message> {
+    fn list(&mut self, folder: PathBuf) -> Task<Message> {
+        let Some(generation) = self.tree.as_mut().and_then(|tree| tree.ask(&folder)) else { return Task::none() };
         let hidden = self.prefs.hidden_files;
         let read = folder.clone();
         blocking(
             move || tree::list(&read, hidden).map_err(|error| error.to_string()),
-            move |result| Message::Listed(folder, result),
+            move |result| Message::Listed(folder, generation, result),
         )
     }
 
     pub(super) fn refresh_tree(&mut self) -> Task<Message> {
-        let Some(tree) = &self.tree else { return Task::none() };
-        let mut folders = vec![tree.root.clone()];
-        folders.extend(tree.expanded());
-        Task::batch(folders.into_iter().map(|folder| self.list(folder)).collect::<Vec<_>>())
+        let Some(tree) = &mut self.tree else { return Task::none() };
+        tree.generation += 1;
+        let root = tree.root.clone();
+        self.list(root)
     }
 
     pub(super) fn save_active(&mut self, as_new: bool) -> Task<Message> {
@@ -261,7 +271,7 @@ impl App {
         }
         let doc = &mut self.docs[index];
         if trim && let Some(text) = edit::trim_trailing(&doc.text) {
-            let caret = doc.selected().start.min(text.len());
+            let caret = document::offset(&text, document::position(&doc.text, doc.selected().start));
             let whole = 0..doc.text.len();
             doc.replace(whole, &text, Kind::Other);
             doc.place(caret..caret);

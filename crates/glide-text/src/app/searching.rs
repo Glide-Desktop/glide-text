@@ -171,11 +171,11 @@ impl App {
         let Some(doc) = self.docs.get_mut(self.active) else { return };
         let Some(find) = &self.find else { return };
         let Ok(Some(pattern)) = find.query.compile() else { return };
-        let (text, count) = find::replace_all(&pattern, &find.query, &doc.text, &find.replace);
+        let from = doc.selected().start;
+        let (text, count, caret) = find::replace_all(&pattern, &find.query, &doc.text, &find.replace, from);
         if count == 0 {
             return;
         }
-        let caret = doc.selected().start.min(text.len());
         let whole = 0..doc.text.len();
         doc.replace(whole, &text, Kind::Other);
         doc.place(caret..caret);

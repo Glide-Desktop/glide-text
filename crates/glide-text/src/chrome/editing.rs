@@ -7,12 +7,13 @@ use glide_sdk::widget::{
     Icon, code_block, empty_note, empty_state, markdown_settings, markdown_view, scrollable, text,
     vertical_separator as vertical_rule,
 };
-use iced::widget::{column, container, markdown, mouse_area, row};
+use iced::widget::{Space, column, container, markdown, mouse_area, row};
 use iced::{Element, Fill, Length, Padding};
 
 use crate::app::{App, Command, EDITOR, Message};
 use crate::i18n::Key;
 use crate::syntax::{Bridge, Highlight, Language};
+use crate::table::Table;
 
 pub(super) struct Preview {
     pub(super) paint: Paint,
@@ -76,13 +77,13 @@ impl<'a> markdown::Viewer<'a, Message> for Preview {
     }
 }
 
-fn table_view<'a>(app: &'a App, rows: &'a [Vec<String>]) -> Element<'a, Message> {
+fn table_view<'a>(app: &'a App, table: &'a Table) -> Element<'a, Message> {
     use glide_sdk::widget::{TABLE_CELL, TABLE_ROW, table_header, table_row};
     let paint = app.paint;
-    let Some((head, body)) = rows.split_first() else {
+    let Some((head, body)) = table.rows.split_first() else {
         return empty_note(&paint, Icon::File, "", Key::EmptyTable.text(app.lang));
     };
-    let widths = crate::table::widths(rows);
+    let widths = &table.widths;
     let cells = |values: &'a [String], bold: bool, color: iced::Color| -> Vec<Element<'a, Message>> {
         let style = if bold { TextStyle { weight: 600, ..TextStyle::CAP } } else { TextStyle::CAP };
         (0..widths.len())
@@ -97,11 +98,16 @@ fn table_view<'a>(app: &'a App, rows: &'a [Vec<String>]) -> Element<'a, Message>
             .collect()
     };
     let header = table_header(&paint, cells(head, true, paint.fg_2()));
-    let lines = body.iter().enumerate().map(|(index, values)| {
+    let shown = crate::table::shown(body.len(), app.table_offset, app.window.size.height, TABLE_ROW);
+    let above = Space::new().height(shown.start as f32 * TABLE_ROW);
+    let below = Space::new().height((body.len() - shown.end) as f32 * TABLE_ROW);
+    let lines = body.iter().enumerate().take(shown.end).skip(shown.start).map(|(index, values)| {
         let content = iced::widget::Row::with_children(cells(values, false, paint.fg_1()));
         table_row(&paint, content, 0.0, index % 2 == 1, 0.0, TABLE_ROW)
     });
-    column![header, scrollable(&paint, iced::widget::column(lines)).height(Fill)].into()
+    let body = scrollable(&paint, column![above, iced::widget::column(lines), below])
+        .on_scroll(|view| Message::TableScrolled(view.absolute_offset().y));
+    column![header, body.height(Fill)].into()
 }
 
 pub(super) fn editor(app: &App) -> Element<'_, Message> {
@@ -129,11 +135,11 @@ pub(super) fn editor(app: &App) -> Element<'_, Message> {
         }
         return editor.into();
     }
-    if let Some((_, _, rows)) = &app.table {
+    if let Some(table) = &app.table {
         return row![
             container(editor).width(Fill),
             vertical_rule(&paint),
-            container(table_view(app, rows)).width(Fill)
+            container(table_view(app, table)).width(Fill)
         ]
         .into();
     }

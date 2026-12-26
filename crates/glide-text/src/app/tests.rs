@@ -13,12 +13,13 @@ use iced::keyboard::{
 use iced::widget::text_editor::Action;
 
 use super::files::suggested_name;
-use super::upkeep::{Poll, Stamp, stamps};
+use super::session::{draft, write_drafts};
+use super::upkeep::{Stamp, disk_changes, stamps};
 use super::{
     After, Answer, App, Bar, Command, DialogKind, FinderMessage, MenuKind, Message, parse_args, shortcut,
     shortcut_label,
 };
-use crate::config::Preferences;
+use crate::config::{Preferences, Session, SessionTab};
 use crate::document::{self, Document, Encoding, Ending, Hazard, LoadError};
 use crate::finder;
 use crate::history::Kind;
@@ -429,7 +430,7 @@ fn a_csv_file_previews_as_a_table_and_a_text_file_has_no_preview() {
     assert!(doc.previewable());
     app.preview = true;
     app.refresh_preview();
-    let (_, _, rows) = app.table.as_ref().expect("a table for a csv file");
+    let rows = &app.table.as_ref().expect("a table for a csv file").rows;
     assert_eq!(rows, &[vec!["id".to_string(), "name".to_string()], vec!["1".to_string(), "Ada, L.".to_string()]]);
     assert!(app.markdown.is_none());
     app.doc_mut().unwrap().path = Some(PathBuf::from("/tmp/notes.txt"));
@@ -498,8 +499,6 @@ fn changed_behind_our_back(app: &mut App, path: &Path, text: &str) {
 }
 
 fn poll_disk(app: &mut App) {
-    let _ = app.update(Message::Tick);
-    assert_eq!(app.disk, Poll::Asked, "the files are looked at off the window's thread");
     let seen = stamps(app.watched());
     let _ = app.update(Message::Stamped(seen));
 }
@@ -706,4 +705,189 @@ fn when_the_shell_shows_the_menu_bar_the_window_drops_its_own_and_runs_clicked_c
     assert_eq!(app.docs.len(), 2, "a stale id does nothing");
     let _ = app.update(Message::MenuBar(menubar::Event::Shown(false)));
     assert!(!app.shell_menu, "the window takes its menu bar back when the shell stops showing one");
+}
+
+#[test]
+fn the_disk_is_watched_off_the_window_thread_and_only_changes_are_reported() {
+    let (mut app, folder, path) = opened_file("watch", "one\n");
+    let mut idle = disk_changes(app.watched());
+    changed_behind_our_back(&mut app, &path, "external\n");
+    let mut changes = disk_changes(app.watched());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let news = loop {
+        if let Ok(news) = changes.try_recv() {
+            break news;
+        }
+        assert!(std::time::Instant::now() < deadline, "the change is reported");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(news, stamps(app.watched()));
+    let _ = app.update(Message::Stamped(news));
+    assert_eq!(app.doc().unwrap().disk, document::modified(&path));
+    let unchanged = document::modified(&path);
+    while let Ok(stamps) = idle.try_recv() {
+        assert!(stamps.iter().all(|(_, seen, disk)| seen != disk && *disk == unchanged));
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_document_whose_file_was_deleted_counts_as_unsaved() {
+    let (mut app, folder, _) = opened_file("deleted", "one\n");
+    std::fs::remove_dir_all(&folder).unwrap();
+    poll_disk(&mut app);
+    let doc = app.doc().unwrap();
+    assert!(doc.changed_on_disk && doc.dirty(), "the window holds the only copy");
+    let _ = app.update(Message::Disk(false));
+    assert!(app.doc().unwrap().dirty() && !app.doc().unwrap().changed_on_disk);
+    let id = app.doc().unwrap().id;
+    let _ = app.close_many(vec![id]);
+    assert!(app.dialog.is_some(), "closing the tab asks first");
+}
+
+#[test]
+fn a_write_that_lands_while_a_file_is_read_is_still_noticed() {
+    let (_, folder, path) = opened_file("early-stamp", "one\n");
+    let decoded = document::read(&path).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    let doc = Document::open(1, path.clone(), decoded);
+    assert_ne!(doc.disk, document::modified(&path));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_jump_waits_for_its_own_file() {
+    let (mut app, folder, path) = opened_file("jump", "one\n");
+    let other = folder.join("other.txt");
+    std::fs::write(&other, "a\nb\nc\nd\n").unwrap();
+    app.pending_jump = Some((other.clone(), 3));
+    let _ = app.update(Message::Loaded(path.clone(), document::read(&path)));
+    let _ = app.update(Message::Loaded(other.clone(), document::read(&other)));
+    assert_eq!(app.doc().unwrap().path.as_ref(), Some(&other));
+    assert_eq!(app.doc().unwrap().cursor().position.line, 3);
+    assert!(app.pending_jump.is_none());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn closing_the_finder_stops_its_search() {
+    let mut app = app();
+    let _ = app.update(Message::Command(Command::QuickOpen));
+    let before = app.finder_latest.load(std::sync::atomic::Ordering::Relaxed);
+    let _ = app.update(Message::Escape);
+    assert!(app.finder.is_none());
+    assert_ne!(app.finder_latest.load(std::sync::atomic::Ordering::Relaxed), before);
+}
+
+#[test]
+fn trimming_and_replacing_everything_keep_the_caret_in_its_line() {
+    let mut app = app();
+    typed(&mut app, "one   \ntwo   \nthree");
+    let _ = app.update(Message::Command(Command::TrimTrailing));
+    let doc = app.doc().unwrap();
+    assert_eq!(doc.text, "one\ntwo\nthree");
+    assert_eq!((doc.cursor().position.line, doc.cursor().position.column), (2, 5));
+}
+
+#[test]
+fn highlighting_that_no_longer_fits_the_lines_is_not_shown() {
+    let mut app = app();
+    typed(&mut app, "one\ntwo");
+    let doc = app.doc().unwrap();
+    let (id, revision, lines) = (doc.id, doc.revision, Arc::clone(&doc.lines));
+    let _ = app.update(Message::Highlighted(id, revision - 1, Language::Rust, Arc::new(vec![Vec::new()])));
+    assert_eq!(app.doc().unwrap().lines, lines);
+}
+
+#[test]
+fn whatever_changes_the_exported_menu_changes_its_basis() {
+    let (mut app, folder, _) = opened_file("basis", "one\ntwo\n");
+    let mut last = (app.menu_basis(), crate::chrome::export_menu(&app));
+    let mut published = 0;
+    for command in [
+        Command::New,
+        Command::DuplicateLine,
+        Command::Undo,
+        Command::Redo,
+        Command::SelectAll,
+        Command::InsertDate,
+        Command::SetLanguage(Some(Language::Rust)),
+        Command::SetLanguage(Some(Language::Markdown)),
+        Command::TogglePreview,
+        Command::SetEnding(Ending::CrLf),
+        Command::FontSize(18),
+        Command::ToggleSidebar,
+        Command::ToggleStatusBar,
+        Command::ToggleHidden,
+        Command::ToggleFocus,
+        Command::ClearRecent,
+        Command::CloseTab(0),
+    ] {
+        let _ = app.update(Message::Command(command));
+        let now = (app.menu_basis(), crate::chrome::export_menu(&app));
+        assert!(now.0 != last.0 || now.1 == last.1, "{command:?} changes the menu but not its basis");
+        published += usize::from(now.0 != last.0);
+        last = now;
+    }
+    assert!(published > 8);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn background_tabs_of_a_session_arrive_later_in_their_old_order() {
+    let (_, folder, active) = opened_file("restore", "one\n");
+    let paths = ["a.txt", "b.txt", "gone.txt"].map(|name| folder.join(name));
+    std::fs::write(&paths[0], "a\n").unwrap();
+    std::fs::write(&paths[1], "b\nb\n").unwrap();
+    let tab = |path: &Path| SessionTab { path: Some(path.to_path_buf()), line: 1, ..SessionTab::default() };
+    let session = Session {
+        active: 1,
+        tabs: vec![tab(&paths[0]), tab(&active), tab(&paths[2]), tab(&paths[1])],
+        ..Session::default()
+    };
+    let mut app = app();
+    app.docs.clear();
+    let _ = app.restore(&session, &[]);
+    assert_eq!(app.doc().unwrap().path.as_ref(), Some(&active));
+    assert_eq!((app.docs.len(), app.restoring.len()), (1, 3));
+    let waiting: Vec<_> = app.restoring.iter().map(|(id, tab)| (*id, tab.path.clone().unwrap())).collect();
+    for (id, path) in waiting.into_iter().rev() {
+        let _ = app.update(Message::Restored(id, document::read(&path)));
+        let _ = app.update(Message::Restored(id, document::read(&path)));
+    }
+    let shown: Vec<_> = app.docs.iter().filter_map(|doc| doc.path.clone()).collect();
+    assert_eq!(shown, [paths[0].clone(), active.clone(), paths[1].clone()]);
+    assert_eq!(app.doc().unwrap().path.as_ref(), Some(&active), "the shown tab does not change");
+    assert!(app.restoring.is_empty() && app.docs.iter().all(|doc| !doc.dirty()));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
+fn a_draft_is_written_again_only_after_an_edit_or_when_it_is_missing() {
+    let folder = std::env::temp_dir().join(format!("glide-text-drafts-{}", std::process::id()));
+    let mut app = app();
+    typed(&mut app, "one");
+    let doc = app.doc_mut().unwrap();
+    let (file, unwritten) = draft(doc, &folder);
+    assert!(draft(doc, &folder).1.is_some(), "until it is on the disk it stays due");
+    assert!(write_drafts(&folder, &[unwritten.unwrap()]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+    assert!(draft(doc, &folder).1.is_none());
+    typed(&mut app, "two");
+    let doc = app.doc_mut().unwrap();
+    let (same, changed) = draft(doc, &folder);
+    assert_eq!(same, file);
+    assert!(write_drafts(&folder, &[changed.unwrap()]));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), doc.text);
+    std::fs::remove_dir_all(&folder).unwrap();
+    let (_, missing) = draft(doc, &folder);
+    std::fs::write(&folder, "in the way").unwrap();
+    assert!(!write_drafts(&folder, &[missing.unwrap()]), "a failed write is reported");
+    assert!(draft(doc, &folder).1.is_some());
+    std::fs::remove_file(&folder).unwrap();
 }

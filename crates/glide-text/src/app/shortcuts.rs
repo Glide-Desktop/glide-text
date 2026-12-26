@@ -185,7 +185,8 @@ impl App {
         if self.dialog.is_some() {
             return self.answer(Answer::Cancel);
         }
-        if self.finder.take().is_some() {
+        if self.finder.is_some() {
+            self.close_finder();
             return operation::focus(EDITOR);
         }
         if self.goto.take().is_some() {

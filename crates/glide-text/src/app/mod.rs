@@ -29,7 +29,7 @@ use iced::keyboard::{self, Modifiers};
 use iced::widget::{markdown, operation};
 use iced::{Point, Subscription, Task};
 
-use crate::config::{self, Preferences, Session};
+use crate::config::{self, Preferences, Session, SessionTab};
 use crate::document::Document;
 use crate::edit::Indent;
 use crate::finder::Finder;
@@ -38,7 +38,6 @@ use crate::syntax::{Marks, Palette, Settings};
 use crate::tree::Tree;
 use session::claim_primary;
 use system::{intern, tilde};
-use upkeep::Poll;
 
 pub use dialogs::{After, Dialog, DialogKind};
 pub(crate) use finding::FINDER_ID;
@@ -82,7 +81,8 @@ pub struct App {
     finder_latest: Arc<std::sync::atomic::AtomicU64>,
     pending_jump: Option<(PathBuf, usize)>,
     pub markdown: Option<(u64, u64, Vec<markdown::Item>)>,
-    pub table: Option<(u64, u64, Vec<Vec<String>>)>,
+    pub table: Option<crate::table::Table>,
+    pub table_offset: f32,
     in_flight: HashSet<u64>,
     pub recent: Vec<PathBuf>,
     modifiers: Modifiers,
@@ -93,14 +93,15 @@ pub struct App {
     publisher: Option<menubar::Publisher>,
     pub shell_menu: bool,
     exported: Vec<Command>,
+    published: Option<menus::Basis>,
     session_mark: u64,
     session_at: Instant,
     queue: Vec<u64>,
     after: Option<After>,
     batch: Vec<u64>,
     pub(crate) closed: Vec<PathBuf>,
-    disk: Poll,
     reverting: HashSet<u64>,
+    restoring: Vec<(u64, SessionTab)>,
 }
 
 impl App {
@@ -146,6 +147,7 @@ impl App {
             pending_jump: None,
             markdown: None,
             table: None,
+            table_offset: 0.0,
             in_flight: HashSet::new(),
             recent: session.recent.clone(),
             modifiers: Modifiers::empty(),
@@ -156,20 +158,22 @@ impl App {
             publisher: None,
             shell_menu: false,
             exported: Vec::new(),
+            published: None,
             session_mark: 0,
             session_at: Instant::now(),
             queue: Vec::new(),
             after: None,
             batch: Vec::new(),
             closed: Vec::new(),
-            disk: Poll::Idle,
             reverting: HashSet::new(),
+            restoring: Vec::new(),
         };
-        let mut tasks = vec![app.restore(&session)];
+        let mut tasks = vec![app.restore(&session, paths)];
         for path in paths {
             tasks.push(app.open_path(path.clone()));
         }
-        if app.docs.is_empty() && !paths.iter().any(|path| path.is_file() || !path.exists()) {
+        if app.docs.is_empty() && app.restoring.is_empty() && !paths.iter().any(|path| path.is_file() || !path.exists())
+        {
             app.new_document();
         }
         tasks.push(operation::focus(EDITOR));
@@ -289,15 +293,12 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        let quiet = matches!(message, Message::Pointer(_) | Message::Frame);
         let task = self.handle(message);
         let highlight = self.schedule();
         self.refresh_find();
         self.refresh_marks();
         self.refresh_preview();
-        if !quiet {
-            self.publish_menu();
-        }
+        self.publish_menu();
         Task::batch([task, highlight])
     }
 
@@ -310,11 +311,12 @@ impl App {
             Message::Key(event, captured) => return self.on_key(&event, captured),
             Message::Loaded(path, result) => return self.loaded(path, result),
             Message::Reloaded(id, result) => self.reloaded(id, result),
+            Message::Restored(id, result) => self.restored(id, result),
             Message::Chosen(purpose, chosen) => return self.chosen(purpose, chosen),
             Message::SaveTo(id, chosen) => return self.save_to(id, chosen),
             Message::Saved(id, path, generation, result) => return self.saved(id, &path, generation, result),
             Message::Highlighted(id, revision, language, lines) => self.highlighted(id, revision, language, lines),
-            Message::Listed(folder, result) => return self.listed(&folder, result),
+            Message::Listed(folder, generation, result) => return self.listed(&folder, generation, result),
             Message::TreeClicked(path) => return self.click_tree(path),
             Message::TreeMenu(path) => self.open_menu(MenuKind::Tree(path), self.pointer.get(), false),
             Message::TabPressed(index) => {
@@ -362,7 +364,8 @@ impl App {
                 }
                 return self.open_path(path);
             }
-            Message::Tick => return self.tick(),
+            Message::TableScrolled(offset) => self.table_offset = offset,
+            Message::Tick => self.tick(),
             Message::Stamped(stamps) => return self.stamped(stamps),
             Message::Frame => self.settle_reveals(),
             Message::Window(action) => {

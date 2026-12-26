@@ -40,8 +40,9 @@ impl App {
             }
             (finder::Mode::Files, Some(root)) => {
                 let hidden = self.prefs.hidden_files;
+                let latest = Arc::clone(&self.finder_latest);
                 blocking(
-                    move || finder::index(&root, hidden),
+                    move || finder::index(&root, hidden, generation, &latest),
                     move |entries| Message::Finder(FinderMessage::Filled(generation, entries)),
                 )
             }
@@ -85,6 +86,11 @@ impl App {
         Task::batch([operation::focus(FINDER_ID), task])
     }
 
+    pub(super) fn close_finder(&mut self) {
+        self.finder = None;
+        self.finder_latest.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(super) fn on_finder(&mut self, message: FinderMessage) -> Task<Message> {
         let Some(open) = &mut self.finder else { return Task::none() };
         match message {
@@ -126,12 +132,12 @@ impl App {
                 Task::none()
             }
             FinderMessage::Close => {
-                self.finder = None;
+                self.close_finder();
                 operation::focus(EDITOR)
             }
             FinderMessage::Submit => {
                 let Some(target) = open.current().map(|entry| entry.target.clone()) else { return Task::none() };
-                self.finder = None;
+                self.close_finder();
                 match target {
                     finder::Target::File(path) => self.open_path(path),
                     finder::Target::Tab(id) => {

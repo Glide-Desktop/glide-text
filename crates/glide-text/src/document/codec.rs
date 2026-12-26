@@ -54,11 +54,20 @@ pub struct Decoded {
     pub ending: Ending,
     pub mixed: bool,
     pub suspect: bool,
+    pub disk: Option<SystemTime>,
 }
 
 impl Decoded {
     pub(crate) fn plain(text: String) -> Self {
-        Self { text, encoding: Encoding::Utf8, bom: false, ending: Ending::Lf, mixed: false, suspect: false }
+        Self {
+            text,
+            encoding: Encoding::Utf8,
+            bom: false,
+            ending: Ending::Lf,
+            mixed: false,
+            suspect: false,
+            disk: None,
+        }
     }
 }
 
@@ -142,7 +151,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, LoadError> {
     };
     let suspect = encoding == Encoding::Latin1 && damaged_utf8(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes));
     let (text, ending, mixed) = normalise(&text);
-    Ok(Decoded { text, encoding, bom, ending, mixed, suspect })
+    Ok(Decoded { text, encoding, bom, ending, mixed, suspect, disk: None })
 }
 
 #[must_use]
@@ -172,12 +181,16 @@ pub fn fits(text: &str, encoding: Encoding) -> bool {
 }
 
 pub fn read(path: &Path) -> Result<Decoded, LoadError> {
-    let size = std::fs::metadata(path).map_err(|error| LoadError::Io(error.to_string()))?.len();
-    if size > MAX_BYTES {
-        return Err(LoadError::Large(size));
+    use std::io::Read;
+    let failed = |error: std::io::Error| LoadError::Io(error.to_string());
+    let mut file = std::fs::File::open(path).map_err(failed)?;
+    let meta = file.metadata().map_err(failed)?;
+    if meta.len() > MAX_BYTES {
+        return Err(LoadError::Large(meta.len()));
     }
-    let bytes = std::fs::read(path).map_err(|error| LoadError::Io(error.to_string()))?;
-    decode(&bytes)
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.read_to_end(&mut bytes).map_err(failed)?;
+    Ok(Decoded { disk: meta.modified().ok(), ..decode(&bytes)? })
 }
 
 pub fn write(path: &Path, bytes: &[u8]) -> std::io::Result<SystemTime> {

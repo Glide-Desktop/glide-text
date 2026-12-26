@@ -1,5 +1,22 @@
 pub const ROWS: usize = 2000;
 
+#[derive(Debug, Clone)]
+pub struct Table {
+    pub doc: u64,
+    pub revision: u64,
+    pub rows: Vec<Vec<String>>,
+    pub widths: Vec<u16>,
+}
+
+#[must_use]
+pub fn shown(rows: usize, offset: f32, height: f32, row: f32) -> std::ops::Range<usize> {
+    let fit = (height / row).ceil() as usize;
+    let first = ((offset / row) as usize).min(rows.saturating_sub(fit));
+    first.saturating_sub(MARGIN)..(first + fit + MARGIN).min(rows)
+}
+
+const MARGIN: usize = 20;
+
 #[must_use]
 pub fn parse(text: &str, delimiter: char) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
@@ -96,6 +113,14 @@ mod tests {
         assert_eq!(widths(&rows), [4, 12]);
         let long = parse(&format!("{}\n", "z".repeat(90)), ',');
         assert_eq!(widths(&long), [40]);
+    }
+
+    #[test]
+    fn only_the_rows_near_the_viewport_are_built() {
+        assert_eq!(shown(2000, 0.0, 300.0, 30.0), 0..30);
+        assert_eq!(shown(2000, 3000.0, 300.0, 30.0), 80..130);
+        assert_eq!(shown(2000, 1.0e6, 300.0, 30.0), 1970..2000, "a stale offset past the end shows the last page");
+        assert_eq!(shown(3, 900.0, 300.0, 30.0), 0..3);
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn commentable(doc: &Document) -> bool {
 #[allow(clippy::too_many_lines)] // The whole menu bar as one table, so menus and shortcuts read side by side
 pub(super) fn bar_items(app: &App, bar: Bar) -> Vec<Item> {
     let doc = app.doc();
-    let selection = doc.is_some_and(|doc| !doc.selected().is_empty());
+    let selection = doc.is_some_and(Document::has_selection);
     let path = doc.is_some_and(|doc| doc.path.is_some());
     let has = doc.is_some();
     match bar {
@@ -186,7 +186,7 @@ pub fn menu_items(app: &App, kind: &MenuKind) -> Vec<Item> {
 
 fn context_items(app: &App) -> Vec<Item> {
     let doc = app.doc();
-    let selection = doc.is_some_and(|doc| !doc.selected().is_empty());
+    let selection = doc.is_some_and(Document::has_selection);
     vec![
         drawn(app, Glyph::Undo, Key::Undo, Command::Undo, doc.is_some_and(|doc| doc.history.can_undo())),
         drawn(app, Glyph::Redo, Key::Redo, Command::Redo, doc.is_some_and(|doc| doc.history.can_redo())),
